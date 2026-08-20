@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AI Resume Reviewer backend - Cognito auth, Lambda API, S3 storage
+Parameters:
+  GeminiApiKey:
+    Type: String
+    NoEcho: true
+    Description: Your free Gemini API key (from aistudio.google.com)
+Globals:
+  Function:
+    Timeout: 120
+    MemorySize: 512
+    Runtime: python3.12
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: resume-reviewer-users
+      AutoVerifiedAttributes:
+      - email
+      UsernameAttributes:
+      - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 6
+          RequireLowercase: false
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: resume-reviewer-app
+      UserPoolId:
+        Ref: UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+      - ALLOW_USER_SRP_AUTH
+      - ALLOW_REFRESH_TOKEN_AUTH
+  ResumeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: resume-reviewer-files-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: resume-reviewer-api
+      CodeUri: ApiFunction
+      Handler: app.handler
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+          - '*'
+          AllowMethods:
+          - '*'
+          AllowHeaders:
+          - '*'
+      Environment:
+        Variables:
+          GEMINI_API_KEY:
+            Ref: GeminiApiKey
+          RESUME_BUCKET:
+            Ref: ResumeBucket
+          USER_POOL_ID:
+            Ref: UserPool
+          APP_CLIENT_ID:
+            Ref: UserPoolClient
+          AWS_REGION_NAME:
+            Ref: AWS::Region
+          MODEL_ID: gemini-3.6-flash
+      Policies:
+      - S3CrudPolicy:
+          BucketName:
+            Fn::Sub: resume-reviewer-files-${AWS::AccountId}
+    Metadata:
+      SamResourceId: ApiFunction
+Outputs:
+  ApiUrl:
+    Description: Base URL of the API (paste into the Flutter app)
+    Value:
+      Fn::GetAtt:
+      - ApiFunctionUrl
+      - FunctionUrl
+  UserPoolId:
+    Description: Cognito User Pool ID (paste into the Flutter app)
+    Value:
+      Ref: UserPool
+  AppClientId:
+    Description: Cognito App Client ID (paste into the Flutter app)
+    Value:
+      Ref: UserPoolClient
+  Region:
+    Description: AWS region (paste into the Flutter app)
+    Value:
+      Ref: AWS::Region
