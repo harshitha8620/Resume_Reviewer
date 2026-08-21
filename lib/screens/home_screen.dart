@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../main.dart';
 import '../models/review.dart';
@@ -12,6 +13,7 @@ import '../widgets/robot_avatar.dart';
 import '../widgets/typing_dots.dart';
 import 'profile_screen.dart';
 import 'settings_screen.dart';
+import 'job_match_screen.dart';
 import 'review_screen.dart';
 
 /// The main screen: a Claude-style shell with a sidebar (drawer) of saved
@@ -143,11 +145,59 @@ class _HomeScreenState extends State<HomeScreen> {
       case 'askEmployment':
         _selectedEmployment.add(text);
         await _finishEmployment();
+      case 'askJd':
+        final lower = text.toLowerCase();
+        if (text.length >= 80) {
+          s.jobDescription = text;
+          s.stage = 'askUpload';
+          _save();
+          await _remiSays(
+              'Perfect, got the job description! 📋\n\nNow tap the 📎 '
+              'paperclip and upload your resume — I\'ll review it for '
+              '${s.targetRole} AND show you how well it matches this '
+              'exact job.');
+        } else if (lower.contains('no') || lower.contains('skip') ||
+            lower.contains('just review')) {
+          s.stage = 'askUpload';
+          _save();
+          await _remiSays(
+              'No problem! ✨ Tap the 📎 paperclip and upload your '
+              'resume (PDF or Word) — I\'ll review it for ${s.targetRole}.');
+        } else {
+          await _remiSays(
+              'Hmm, that looks a bit short for a job description 🤔 — '
+              'paste the full posting, or tap "Just review my resume" '
+              'below.');
+        }
       case 'askUpload':
         await _remiSays(
             'Tap the 📎 paperclip on the left of the text box to upload '
             'your resume (PDF or Word) — then I\'ll review it!');
       case 'coaching':
+        if (s.jobsPrompt == 'pending') {
+          final lower = text.toLowerCase();
+          if (lower.startsWith('y') || lower.contains('yes') ||
+              lower.contains('sure') || lower.contains('show')) {
+            s.jobsPrompt = 'done';
+            _addJobLinks();
+            return;
+          }
+          if (lower.startsWith('n')) {
+            s.jobsPrompt = 'done';
+            _save();
+            await _remiSays(
+                'No problem! Just say "show me jobs" anytime. 😊\n\n'
+                'Anything about your review I can explain?');
+            return;
+          }
+          s.jobsPrompt = 'done';
+          _save();
+        }
+        if (text.toLowerCase().contains('show me jobs') ||
+            text.toLowerCase().contains('job links')) {
+          _addJobLinks();
+          return;
+        }
         await _coachReply();
       default:
         break;
@@ -157,12 +207,27 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _finishEmployment() async {
     final s = _current!;
     s.employment = _selectedEmployment.join(', ');
-    s.stage = 'askUpload';
+    s.stage = 'askJd';
     _save();
     await _remiSays(
-        'Got it: ${s.employment} ✅\n\nNow please upload your resume — tap '
-        'the 📎 paperclip at the bottom-left (PDF or Word .docx). I\'ll '
-        'review it specifically for ${s.targetRole} (${s.employment}).');
+        'Got it: ${s.employment} ✅\n\nOne more thing — do you have a '
+        'specific job posting in mind? 🎯\n\nIf yes, paste the full job '
+        'description here and I\'ll score your resume against that exact '
+        'job. If not, tap "Just review my resume" below.');
+  }
+
+  Future<void> _skipJd() async {
+    final s = _current!;
+    setState(() {
+      s.messages.add(ChatMessage('user', 'Just review my resume'));
+    });
+    _save();
+    _scrollDown();
+    s.stage = 'askUpload';
+    await _remiSays(
+        'You got it! ✨ Tap the 📎 paperclip at the bottom-left and '
+        'upload your resume (PDF or Word) — I\'ll review it for '
+        '${s.targetRole} (${s.employment}).');
   }
 
   void _confirmEmployment() {
@@ -233,6 +298,11 @@ class _HomeScreenState extends State<HomeScreen> {
           _error = 'Answer Remi\'s questions first — then upload 🙂');
       return;
     }
+    if (s.stage == 'askJd') {
+      // Uploading now counts as skipping the job-description question.
+      s.stage = 'askUpload';
+      _save();
+    }
 
     List<PlatformFile> result = [];
     try {
@@ -284,20 +354,28 @@ class _HomeScreenState extends State<HomeScreen> {
           'target_role': s.targetRole,
           'employment_type': s.employment,
         },
+        jobDescription: s.jobDescription,
       );
       if (!mounted) return;
       setState(() {
-        s.review = review.toStored();
+        s.review = review.toStored();   // latest review: powers coaching + job match
         s.stage = 'coaching';
-        s.messages.add(ChatMessage('assistant', '', kind: 'review'));
+        s.messages.add(ChatMessage('assistant', '', kind: 'review',
+            data: review.toStored()));    // frozen copy: this card forever
+        final match =
+            (review.jobMatch?['match_score'] as num?)?.round();
         s.messages.add(ChatMessage(
             'assistant',
-            'Your score: ${review.score}/100 for ${s.targetRole}. 🎯\n\n'
-            'Tap the card above for the full breakdown.\n\n'
-            'Is there anything I can help you with? For example:\n'
-            '\n•  Explain any point in more detail'
-            '\n•  Suggest how to rewrite a weak bullet'
-            '\n•  Dig deeper into a section'));
+            'Your score: ${review.score}/100 for ${s.targetRole}. 🎯'
+            '${match != null ? '\nJob match: $match% against the job '
+                'description you gave me — details in the "Job match" tab '
+                'of the card above!' : ''}\n\n'
+            'Tap the card above for the full breakdown.'));
+        s.jobsPrompt = 'pending';
+        s.messages.add(ChatMessage(
+            'assistant',
+            'By the way — want me to pull up live ${s.targetRole} '
+            'openings you can apply to right now? 🔍'));
         _mood = RobotExpression.excited;
       });
       _save();
@@ -319,8 +397,52 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _openFullReview() {
-    final stored = _current?.review;
+  void _addJobLinks() {
+    final s = _current!;
+    setState(() {
+      s.messages.add(ChatMessage('user', 'Yes, show me jobs!'));
+      s.messages.add(ChatMessage('assistant', '', kind: 'joblinks',
+          data: {'role': s.targetRole, 'employment': s.employment}));
+      s.messages.add(ChatMessage('assistant',
+          'There you go — fresh listings for ${s.targetRole}, one tap '
+          'away. 🍀 Good luck, and remember: tailor the resume to each '
+          'one (the 💼 button helps with that!).'));
+      s.jobsPrompt = 'done';
+    });
+    _save();
+    _scrollDown();
+  }
+
+  Future<void> _openLink(String url) async {
+    final uri = Uri.parse(url);
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not open the link')));
+      }
+    }
+  }
+
+  Widget _jobLinkButton(String label, String url) {
+    return SizedBox(
+      width: double.infinity,
+      child: OutlinedButton.icon(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: AppColors.ink,
+          side: BorderSide(color: AppColors.ink.withOpacity(0.2)),
+          alignment: Alignment.centerLeft,
+        ),
+        onPressed: () => _openLink(url),
+        icon: const Icon(Icons.open_in_new, size: 18),
+        label: Text(label,
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+      ),
+    );
+  }
+
+  void _openStoredReview(Map<String, dynamic>? stored) {
     if (stored == null) return;
     Navigator.of(context).push(MaterialPageRoute(
         builder: (_) =>
@@ -507,11 +629,51 @@ class _HomeScreenState extends State<HomeScreen> {
                       role: 'assistant', dots: true, content: '');
                 }
                 final m = s.messages[i];
+                if (m.kind == 'joblinks') {
+                  final role = m.data?['role']?.toString() ?? s.targetRole;
+                  final emp = m.data?['employment']?.toString() ?? '';
+                  final q = Uri.encodeComponent(
+                      emp.contains('Internship') ? '$role intern' : role);
+                  return Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 12, left: 40),
+                      padding: const EdgeInsets.all(16),
+                      constraints: BoxConstraints(
+                          maxWidth:
+                              MediaQuery.of(context).size.width * 0.8),
+                      decoration: BoxDecoration(
+                        color: AppColors.card,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                            color: AppColors.signal.withOpacity(0.5)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('🔍 $role openings',
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 10),
+                          _jobLinkButton('Indeed',
+                              'https://www.indeed.com/jobs?q=$q'),
+                          const SizedBox(height: 8),
+                          _jobLinkButton('LinkedIn Jobs',
+                              'https://www.linkedin.com/jobs/search/?keywords=$q'),
+                          const SizedBox(height: 8),
+                          _jobLinkButton('Google Jobs',
+                              'https://www.google.com/search?q=$q+jobs'),
+                        ],
+                      ),
+                    ),
+                  );
+                }
                 if (m.kind == 'review') {
+                  final stored = m.data ?? s.review;
                   return _ReviewCard(
-                      score: (s.review?['score'] as num?)?.round() ?? 0,
+                      score: (stored?['score'] as num?)?.round() ?? 0,
                       role: s.targetRole,
-                      onTap: _openFullReview);
+                      onTap: () => _openStoredReview(stored));
                 }
                 final expr = (i == 0)
                     ? RobotExpression.wave
@@ -521,6 +683,56 @@ class _HomeScreenState extends State<HomeScreen> {
               },
             ),
           ),
+          if (s.stage == 'askJd' && !_typing)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _skipJd,
+                  icon: const Icon(Icons.fast_forward),
+                  label: const Text('Just review my resume'),
+                ),
+              ),
+            ),
+          if (s.stage == 'coaching' &&
+              s.jobsPrompt == 'pending' &&
+              !_typing &&
+              !_reviewing)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _addJobLinks,
+                      icon: const Icon(Icons.search),
+                      label: const Text('Yes, show jobs!'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () async {
+                        final s2 = _current!;
+                        setState(() {
+                          s2.messages
+                              .add(ChatMessage('user', 'No thanks'));
+                          s2.jobsPrompt = 'done';
+                        });
+                        _save();
+                        _scrollDown();
+                        await _remiSays(
+                            'No problem! Just say "show me jobs" '
+                            'anytime. 😊 Anything about your review I '
+                            'can explain?');
+                      },
+                      child: const Text('Not now'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (s.stage == 'askEmployment' && !_typing)
             Container(
               width: double.infinity,
@@ -600,6 +812,26 @@ class _HomeScreenState extends State<HomeScreen> {
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
               child: Row(
                 children: [
+                  if (s.review != null)
+                    IconButton.filledTonal(
+                      tooltip: 'Job Match — compare with a job description',
+                      style: IconButton.styleFrom(
+                          backgroundColor:
+                              AppColors.good.withOpacity(0.15),
+                          foregroundColor: AppColors.ink),
+                      onPressed: (_reviewing || _typing)
+                          ? null
+                          : () {
+                              final stored = s.review;
+                              if (stored == null) return;
+                              Navigator.of(context).push(MaterialPageRoute(
+                                  builder: (_) => JobMatchScreen(
+                                      review: ResumeReview.fromStored(
+                                          stored))));
+                            },
+                      icon: const Icon(Icons.work_outline),
+                    ),
+                  if (s.review != null) const SizedBox(width: 6),
                   IconButton.filledTonal(
                     tooltip: 'Upload resume (PDF or Word)',
                     style: IconButton.styleFrom(

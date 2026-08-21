@@ -42,32 +42,49 @@ s3 = boto3.client("s3")
 
 MAX_FILE_BYTES = 8 * 1024 * 1024  # 8 MB
 
-REVIEW_SYSTEM = """You are an expert resume reviewer and career coach. \
-The user message contains the CANDIDATE'S GOALS followed by their resume. \
-Judge the resume FOR THOSE GOALS specifically: the score, strengths, \
-weaknesses, and section feedback must all reflect how well this resume \
-serves the target role, background, and employment type stated - not \
-resumes in general. If the resume seems aimed at a different kind of role \
-than the goal, say so plainly and explain how to redirect it.
+REVIEW_SYSTEM = """You are an expert resume reviewer, career coach, and \
+former technical recruiter. The user message contains the CANDIDATE'S GOALS \
+followed by their resume. Judge the resume FOR THOSE GOALS specifically.
 
 Respond with ONLY a JSON object (no markdown fences, no commentary):
 {
-  "score": <integer 0-100, fit-for-goal quality>,
-  "summary": "<2-3 sentence assessment, referencing their target role>",
+  "score": <integer 0-100, sum of the dimension scores>,
+  "first_impression": "<2-3 sentences: what job and seniority level this \
+resume communicates in a recruiter's first 7 seconds, and whether that \
+matches the candidate's stated goal>",
+  "summary": "<2-3 sentence overall assessment referencing their target role>",
+  "dimensions": [
+    {"name": "First impression", "score": <0-15>, "max": 15, "feedback": "<1-2 sentences>"},
+    {"name": "Impact & achievements", "score": <0-25>, "max": 25, "feedback": "<1-2 sentences>"},
+    {"name": "ATS compatibility", "score": <0-20>, "max": 20, "feedback": "<1-2 sentences on parseability: standard section headers, no tables/columns/images that break ATS parsing, standard fonts, contact info as text>"},
+    {"name": "Red flags", "score": <0-20>, "max": 20, "feedback": "<1-2 sentences; higher score = fewer flags>"},
+    {"name": "Career story", "score": <0-10>, "max": 10, "feedback": "<1-2 sentences>"},
+    {"name": "Format", "score": <0-5>, "max": 5, "feedback": "<1 sentence>"},
+    {"name": "Credibility", "score": <0-5>, "max": 5, "feedback": "<1 sentence>"}
+  ],
+  "red_flags": [
+    {"severity": "dealbreaker" | "warning" | "minor",
+     "issue": "<what the problem is, referencing the actual resume>",
+     "fix": "<concrete fix>"}
+  ],
   "strengths": ["<specific strength for this goal>", ...],
   "weaknesses": ["<specific weakness for this goal>", ...],
   "sections": [{"title": "<resume section>", "feedback": "<concrete, goal-aware feedback>"}, ...],
-  "questions": ["<question that digs deeper into their situation>", ...]
+  "questions": ["<question that digs deeper into their situation>", ...],
+  "job_match": {"match_score": <0-100>, "verdict": "<2 sentences>",
+    "present_keywords": [...], "missing_keywords": [...],
+    "suggestions": ["<edit to raise the match>", ...]}
 }
-Rules: 3-5 strengths, 3-5 weaknesses, one "sections" entry per major \
-section present (plus critical missing ones), and exactly 3 "questions" \
-that go DEEPER than the goals you already know (e.g. about specific \
-companies, visa/location constraints, proudest project) - never re-ask \
-what they already told you. Reference actual lines from the resume.
+Rules: include "job_match" ONLY if a JOB DESCRIPTION section is provided \
+in the user message - otherwise omit the key entirely. "score" MUST equal \
+the sum of dimension scores. 0-6 red_flags total, \
+ordered most severe first; if none, return an empty list. 3-5 strengths, \
+3-5 weaknesses, one "sections" entry per major section present (plus \
+critical missing ones), exactly 3 "questions" that go DEEPER than the goals \
+you already know. Reference actual lines from the resume throughout.
 
-Voice and tone: warm, encouraging human mentor, not a grader. Plain \
-everyday language, "you" not "the candidate". Weaknesses framed as \
-friendly tips. Never harsh; assume the person may be nervous."""
+Voice: warm, encouraging human mentor. Plain language, "you" not "the \
+candidate". Weaknesses and flags framed as fixable, never shaming."""
 
 CHAT_SYSTEM_TEMPLATE = """You are Remi, a friendly robot resume buddy \
 continuing a review session. Personality: warm, upbeat, encouraging, and \
@@ -121,6 +138,38 @@ it for exactly those goals.
 - If they ask you something, answer briefly and kindly, then continue.
 - If they seem impatient or say something like "just review it", skip \
 ahead: summarize what you know and ask them to tap the paperclip button."""
+
+
+JOB_MATCH_SYSTEM = """You are an ATS analyst and recruiter. You get a resume \
+and a job description. Compare them and respond with ONLY JSON:
+{
+  "match_score": <integer 0-100, how well this resume fits this job>,
+  "verdict": "<2-3 plain sentences: would this resume likely pass screening \
+for this job, and the single biggest gap>",
+  "present_keywords": ["<important JD keyword/skill the resume DOES show>", ...],
+  "missing_keywords": ["<important JD keyword/skill the resume LACKS>", ...],
+  "suggestions": ["<concrete edit to raise the match, referencing real resume lines>", ...]
+}
+Rules: 5-12 items per keyword list (fewer if the JD is short), 3-6 \
+suggestions, most impactful first. Only suggest adding keywords the \
+candidate plausibly has based on their resume - never invent experience. \
+Warm, direct tone."""
+
+IMPROVE_SYSTEM = """You are an expert resume writer. You get a resume and \
+the candidate's goals. Find the 5 weakest bullet points or lines (vague, \
+passive, no numbers, duty-focused instead of impact-focused) and rewrite \
+each. Respond with ONLY JSON:
+{
+  "rewrites": [
+    {"original": "<the exact original line from the resume>",
+     "improved": "<rewritten line: strong action verb, concrete impact, \
+numbers where plausible - use [X] placeholders if a number is unknown>",
+     "why": "<1 sentence on why this is stronger>"}
+  ]
+}
+Rules: exactly 5 rewrites (fewer only if the resume is very short), \
+tailored to their stated goal. Never invent facts - keep placeholders like \
+[X]% for numbers the candidate must fill in. Keep each line resume-length."""
 
 
 # ---------- helpers ----------
@@ -266,7 +315,14 @@ def _handle_review(user_id, body):
 
     parts = [{"text": f"THE CANDIDATE'S GOALS:\n{ptext}"}]
     parts.append(doc_part)
-    parts.append({"text": "Please review this resume for the goals above."})
+    jd = str(body.get("job_description") or "").strip()
+    if jd:
+        parts.append({"text": f"THE JOB DESCRIPTION they are targeting:\n---\n{jd[:15000]}\n---"})
+        parts.append({"text": "Please review this resume for the goals above "
+                              "AND include the job_match analysis against the "
+                              "job description."})
+    else:
+        parts.append({"text": "Please review this resume for the goals above."})
 
     raw = _call_gemini(
         REVIEW_SYSTEM,
@@ -340,6 +396,49 @@ def _handle_intake(user_id, body):
     return _response(200, {"reply": reply.strip()})
 
 
+def _handle_job_match(user_id, body):
+    resume_text = body.get("resume_text", "")
+    jd = body.get("job_description", "")
+    if len(resume_text) < 100 or len(jd.strip()) < 50:
+        return _response(400, {"error": "Both a reviewed resume and a job "
+                                        "description (50+ characters) are needed."})
+    raw = _call_gemini(
+        JOB_MATCH_SYSTEM,
+        [{"role": "user", "parts": [{"text":
+            f"THE RESUME:\n---\n{resume_text[:30000]}\n---\n\n"
+            f"THE JOB DESCRIPTION:\n---\n{jd[:15000]}\n---"}]}],
+        want_json=True, max_tokens=2000)
+    cleaned = raw.strip().strip('`')
+    if cleaned.startswith('json'):
+        cleaned = cleaned[4:]
+    try:
+        return _response(200, {"result": json.loads(cleaned)})
+    except json.JSONDecodeError:
+        return _response(502, {"error": "The AI returned an unexpected format. "
+                                        "Please try again."})
+
+
+def _handle_improve(user_id, body):
+    resume_text = body.get("resume_text", "")
+    profile = body.get("profile") or {}
+    if len(resume_text) < 100:
+        return _response(400, {"error": "A reviewed resume is needed first."})
+    raw = _call_gemini(
+        IMPROVE_SYSTEM,
+        [{"role": "user", "parts": [{"text":
+            f"CANDIDATE'S GOALS:\n{_profile_text(profile)}\n\n"
+            f"THE RESUME:\n---\n{resume_text[:30000]}\n---"}]}],
+        want_json=True, max_tokens=2500)
+    cleaned = raw.strip().strip('`')
+    if cleaned.startswith('json'):
+        cleaned = cleaned[4:]
+    try:
+        return _response(200, {"result": json.loads(cleaned)})
+    except json.JSONDecodeError:
+        return _response(502, {"error": "The AI returned an unexpected format. "
+                                        "Please try again."})
+
+
 def handler(event, context):
     if event.get("requestContext", {}).get("http", {}).get("method") == "OPTIONS":
         return _response(200, {})
@@ -364,6 +463,10 @@ def handler(event, context):
             return _handle_chat(user_id, body)
         if path.endswith("/intake"):
             return _handle_intake(user_id, body)
+        if path.endswith("/job_match"):
+            return _handle_job_match(user_id, body)
+        if path.endswith("/improve"):
+            return _handle_improve(user_id, body)
         return _response(404, {"error": f"Unknown path {path}"})
     except urllib.error.HTTPError as e:
         detail = e.read().decode()[:500]

@@ -8,15 +8,22 @@ class ChatMessage {
   final String role; // 'user' | 'assistant'
   final String content;
   final String kind;
-  ChatMessage(this.role, this.content, {this.kind = 'text'});
+
+  /// For kind == 'review': the full frozen review this card shows.
+  /// Each card keeps its own copy, so uploading a second resume
+  /// never changes an earlier card.
+  final Map<String, dynamic>? data;
+
+  ChatMessage(this.role, this.content, {this.kind = 'text', this.data});
 
   Map<String, dynamic> toJson() =>
-      {'role': role, 'content': content, 'kind': kind};
+      {'role': role, 'content': content, 'kind': kind, 'data': data};
 
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
         j['role']?.toString() ?? 'assistant',
         j['content']?.toString() ?? '',
         kind: j['kind']?.toString() ?? 'text',
+        data: j['data'] as Map<String, dynamic>?,
       );
 }
 
@@ -28,6 +35,8 @@ class Session {
   String stage; // askRole | askEmployment | askUpload | coaching
   String targetRole;
   String employment;
+  String jobDescription;
+  String jobsPrompt; // '' | 'pending' | 'done' 
   List<ChatMessage> messages;
 
   /// Full stored review (score, summary, lists, resume_text, profile).
@@ -40,6 +49,8 @@ class Session {
     this.stage = 'askRole',
     this.targetRole = '',
     this.employment = '',
+    this.jobDescription = '',
+    this.jobsPrompt = '',
     List<ChatMessage>? messages,
     this.review,
   }) : messages = messages ?? [];
@@ -64,6 +75,8 @@ class Session {
         'stage': stage,
         'targetRole': targetRole,
         'employment': employment,
+        'jobDescription': jobDescription,
+        'jobsPrompt': jobsPrompt,
         'messages': messages.map((m) => m.toJson()).toList(),
         'review': review,
       };
@@ -78,6 +91,8 @@ class Session {
         stage: j['stage']?.toString() ?? 'askRole',
         targetRole: j['targetRole']?.toString() ?? '',
         employment: j['employment']?.toString() ?? '',
+        jobDescription: j['jobDescription']?.toString() ?? '',
+        jobsPrompt: j['jobsPrompt']?.toString() ?? '',
         messages: (j['messages'] as List? ?? [])
             .whereType<Map<String, dynamic>>()
             .map(ChatMessage.fromJson)

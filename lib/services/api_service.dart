@@ -53,11 +53,14 @@ class ApiService {
     required String filename,
     required List<int> fileBytes,
     required Map<String, String> profile,
+    String? jobDescription,
   }) async {
     final data = await _post('/review', {
       'filename': filename,
       'file_base64': base64Encode(fileBytes),
       'profile': profile,
+      if (jobDescription != null && jobDescription.isNotEmpty)
+        'job_description': jobDescription,
     });
     return ResumeReview.fromJson(
       data['review'] as Map<String, dynamic>,
@@ -74,6 +77,33 @@ class ApiService {
   }) async {
     final data = await _post('/intake', {'messages': messages});
     return data['reply']?.toString() ?? '';
+  }
+
+
+  /// Compares the reviewed resume against a pasted job description.
+  static Future<Map<String, dynamic>> jobMatch({
+    required ResumeReview review,
+    required String jobDescription,
+  }) async {
+    final data = await _post('/job_match', {
+      'resume_text': review.resumeText,
+      'job_description': jobDescription,
+    });
+    return data['result'] as Map<String, dynamic>? ?? {};
+  }
+
+  /// Asks the AI to rewrite the 5 weakest bullet points.
+  static Future<List<Map<String, dynamic>>> improve({
+    required ResumeReview review,
+  }) async {
+    final data = await _post('/improve', {
+      'resume_text': review.resumeText,
+      'profile': review.profile,
+    });
+    final result = data['result'] as Map<String, dynamic>? ?? {};
+    return (result['rewrites'] as List? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
   }
 
   /// Sends the conversation so far; returns the coach's reply.
